@@ -1,0 +1,96 @@
+name: Extension Craft 更新チェック
+
+on:
+  schedule:
+    - cron: "17 */3 * * *" # 3時間おき(毎時0分はActionsが混むのでずらしてある)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PROJECT_ID: "1600089" # Extension Craft
+  PROJECT_URL: "https://www.curseforge.com/minecraft/modpacks/extension-craft"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: CurseForgeから最新fileIdを取得
+        id: fetch
+        env:
+          CF_API_KEY: ${{ secrets.CF_API_KEY }}
+        run: |
+          res=$(curl -sf -H "x-api-key: $CF_API_KEY" \
+            "https://api.curseforge.com/v1/mods/$PROJECT_ID")
+
+          latest_id=$(echo "$res" | jq '.data.mainFileId')
+          file=$(echo "$res" | jq --argjson id "$latest_id" \
+            '.data.latestFiles[] | select(.id == $id)')
+
+          # mainFileId が latestFiles に載っていない場合のフォールバック
+          if [ -z "$file" ] || [ "$file" = "null" ]; then
+            file=$(echo "$res" | jq '.data.latestFiles | max_by(.fileDate)')
+            latest_id=$(echo "$file" | jq '.id')
+          fi
+
+          {
+            echo "latest_id=$latest_id"
+            echo "file_name=$(echo "$file" | jq -r '.displayName')"
+            echo "file_date=$(echo "$file" | jq -r '.fileDate')"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: 前回のfileIdと比較
+        id: compare
+        env:
+          LATEST_ID: ${{ steps.fetch.outputs.latest_id }}
+        run: |
+          prev=$(jq '.fileId' state.json)
+          echo "prev=$prev" >> "$GITHUB_OUTPUT"
+          if [ "$prev" != "$LATEST_ID" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "更新なし (fileId: $prev)"
+          fi
+
+      # 初回実行(prev=null)は記録だけして通知はスキップ
+      - name: Discordに通知
+        if: steps.compare.outputs.changed == 'true' && steps.compare.outputs.prev != 'null'
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          FILE_NAME: ${{ steps.fetch.outputs.file_name }}
+          FILE_DATE: ${{ steps.fetch.outputs.file_date }}
+        run: |
+          payload=$(jq -n \
+            --arg name "$FILE_NAME" \
+            --arg date "$FILE_DATE" \
+            --arg url "$PROJECT_URL/files" \
+            '{
+              embeds: [{
+                title: "Extension Craft が更新されたよ!",
+                description: ("新しいファイル: **" + $name + "**\n公開日時: " + $date),
+                url: $url,
+                color: 15105570
+              }]
+            }')
+          curl -sf -H "Content-Type: application/json" -d "$payload" "$WEBHOOK"
+
+      - name: state.json を更新してpush
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          LATEST_ID: ${{ steps.fetch.outputs.latest_id }}
+          FILE_NAME: ${{ steps.fetch.outputs.file_name }}
+          FILE_DATE: ${{ steps.fetch.outputs.file_date }}
+        run: |
+          jq -n --argjson id "$LATEST_ID" \
+            --arg name "$FILE_NAME" \
+            --arg date "$FILE_DATE" \
+            '{fileId: $id, fileName: $name, fileDate: $date}' > state.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          git commit -m "chore: state.json 更新 (fileId: $LATEST_ID)"
+          git push
